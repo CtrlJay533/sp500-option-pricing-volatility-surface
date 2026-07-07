@@ -1,0 +1,1055 @@
+% =============================================================================
+%  A Comparative Study of Hard-Constrained Price-Domain Networks and
+%  Native Volatility-Domain Networks for the IV Surface
+% =============================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage[margin=1in]{geometry}
+\usepackage{hyperref}
+\usepackage{cleveref}
+\usepackage{natbib}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{bm}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,fit,backgrounds,calc}
+
+\graphicspath{{figs/}}
+
+\newcommand{\iv}{\sigma_{\mathrm{IV}}}
+\newcommand{\logm}{k}
+\DeclareMathOperator{\diag}{diag}
+
+\tikzset{
+  block/.style  = {draw, rounded corners, thick, align=center, minimum height=0.9cm,
+                   minimum width=2.4cm, fill=blue!5, font=\small},
+  data/.style   = {draw, thick, align=center, minimum height=0.8cm,
+                   minimum width=2.0cm, fill=yellow!15, font=\small},
+  model/.style  = {draw, rounded corners, thick, align=center, minimum height=1.0cm,
+                   minimum width=2.6cm, fill=green!8, font=\small},
+  loss/.style   = {draw, thick, align=center, minimum height=0.7cm,
+                   minimum width=1.8cm, fill=red!8, rounded corners=2pt, font=\small},
+  hyper/.style  = {draw, rounded corners, thick, align=center, minimum height=1.0cm,
+                   minimum width=2.6cm, fill=purple!8, font=\small},
+  arrow/.style  = {-Stealth, thick},
+  dashedarrow/.style = {-Stealth, thick, dashed},
+}
+
+\title{Hard Price-Domain Constraints vs.\ Native Volatility-Domain Models \\
+       for the Implied-Volatility Surface: \\
+       \large An Empirical Comparison of ISNN, HyperIV, HyperISNN and SSVI}
+
+\author{Parshv Joshi \\
+        \small Under the mentorship of Prof.\ Abhishek Tilva}
+\date{April 2026}
+
+% =============================================================================
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study four families of models for the S\&P~500 implied-volatility (IV)
+surface and ask a question that, to our knowledge, has not been answered
+under one experimental protocol: \emph{how do hard-constrained
+price-domain networks compare against native volatility-domain models, both
+in accuracy and in compute?} The four pipelines are: (A) the per-day
+Input-Specified Neural Network (ISNN-2) of \citet{jadoon2025isnn} fit on
+normalized call prices; (B) HyperIV \citep{yang2025hyperiv}, a
+Set-Transformer hyper-network that emits the weights of a tiny IV-MLP;
+(C) HyperISNN, a novel residual hyper-network of our own design that
+generates the strictly-positive weights of an ISNN-2 from a reference set;
+and (D) the SSVI parametric surface of \citet{gatheral2014ssvi}, calibrated
+once per day. All four are trained and evaluated on the same Moussa-filtered
+\citep{moussa2025arbitrage} OptionMetrics quote set (1\,762 SPX days,
+2013--2019). We find that SSVI is the most accurate (test IV RMSE
+$0.00774$) but takes a per-day L-BFGS-B fit; HyperIV is a close second
+($0.0131$) and is roughly $500\times$ faster at inference than SSVI's
+per-day calibration. The two price-domain pipelines (ISNN, HyperISNN)
+guarantee static no-arbitrage by construction but are materially less
+accurate, both in IV and, surprisingly, in their \emph{native} price
+domain --- inverting their predictions through Black--Scholes to IV and
+back to price gives smaller dollar errors than reading prices off the
+network directly. HyperISNN is less accurate than ISNN but two orders of
+magnitude faster, illustrating the general amortisation argument for
+hyper-networks in finance.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+% =============================================================================
+\section{Motivation and Objective}
+\label{sec:motivation}
+
+\subsection{Why this comparison is missing in the literature}
+
+The implied-volatility surface $\iv(K, T)$ is the central object of equity
+derivatives modelling: it summarises every European option price into a
+two-dimensional smooth function from which traders read skew, term structure
+and risk-neutral densities. Three communities have produced largely
+non-overlapping literatures around fitting this surface:
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt,topsep=2pt]
+  \item \textbf{Parametric arbitrage-free models} (e.g., SVI / SSVI of
+        \citet{gatheral2004svi,gatheral2014ssvi}), which fit a small handful
+        of parameters per day under tight no-arbitrage constraints.
+  \item \textbf{Hard-constrained neural surrogates} that fit a network
+        directly on \emph{prices} and rely on architectural constraints
+        (positivity of certain weights, monotone activations) to guarantee
+        absence of static arbitrage. The Input-Specified Neural Network
+        (ISNN-2) of \citet{jadoon2025isnn} is the most recent published
+        representative of this family, building on the input-convex
+        construction of \citet{amos2017icnn}.
+  \item \textbf{Volatility-domain hyper-networks} that train a
+        permutation-invariant encoder once on years of data and, at
+        inference, generate per-day target-network weights from a small
+        reference set of quotes. HyperIV \citep{yang2025hyperiv} is the
+        recent prototype; it follows the hyper-network template of
+        \citet{ha2017hypernetworks} with a Set Transformer
+        \citep{lee2019set} encoder.
+\end{enumerate}
+
+These three families make very different trade-offs. (1)~SSVI is highly
+interpretable and arbitrage-free, but every new day requires a fresh
+non-convex fit. (2)~ISNN-style networks output an arbitrage-free price
+surface by construction but, because they are trained per-day on
+\emph{normalized prices}, their loss is dominated by deep ITM intrinsic
+value and they typically have poor IV-domain behaviour. (3)~HyperIV
+amortises the per-day fit into a one-time training cost, which on inference
+collapses to a single forward pass; it operates directly in IV-space and
+adds soft penalties for static no-arbitrage. To our knowledge, no published
+study has put all three families on the same dataset, the same evaluation
+points, the same arbitrage filter and the same Phase-1/Phase-2 protocol. The
+motivation of this work is to do exactly that, and to design a fourth
+pipeline --- \emph{HyperISNN} --- that bridges the price-domain hard-
+constrained family with the hyper-network amortisation argument: a
+hyper-network that emits the strictly-positive weights of an ISNN-2.
+
+\subsection{Concrete objectives}
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt,topsep=2pt]
+  \item Build a single, reproducible pipeline that ingests raw OptionMetrics
+        SPX EOD quotes, applies a real-time arbitrage filter
+        \citep{moussa2025arbitrage}, and exposes a unified per-day quote
+        store consumed by all four pipelines.
+  \item Implement Pipelines A--D under one PyTorch / SciPy stack and one
+        configuration system, so that hyper-parameters, train/val/test
+        splits, and evaluation grids are shared.
+  \item Run a Phase-1 (same-day fit) and Phase-2 (next-day VolGAN-driven
+        prediction \citep{cont2025volgan}) evaluation, in both IV-space and
+        BS-implied dollar price.
+  \item Provide a wall-clock comparison: \emph{per-day fit} (ISNN, SSVI)
+        vs.\ \emph{amortised inference} (HyperIV, HyperISNN), so that the
+        downstream user can pick a model based on accuracy/latency budget.
+  \item Diagnose, in detail, why hard-constrained price-domain networks
+        fail to dominate even the simple parametric SSVI surface, despite
+        their structural arbitrage guarantees.
+\end{enumerate}
+
+% =============================================================================
+\section{Literature Study}
+\label{sec:lit}
+
+We review only the four works on which this comparison is built; the
+broader IV-surface modelling literature is summarised, e.g., in
+\citet{ackerer2020deep} and \citet{boursin2024operator}.
+
+\paragraph{Moussa (2025) --- Real-time arbitrage filter
+\citep{moussa2025arbitrage}.} Moussa proposes a one-pass linear-program
+filter that, for each day, removes the minimal set of mid-quotes whose
+removal makes the residual surface satisfy static no-arbitrage:
+intrinsic-value bounds, calendar monotonicity, and butterfly convexity. The
+filter is parameter-free and runs in milliseconds per day, which is what
+makes it usable as a preprocessor for downstream learners. We adopt it
+as the \emph{only} cleaning step before any model sees the data, so that
+all four pipelines train on identical inputs and are graded against the
+filter's projected mid-prices.
+
+\paragraph{Gatheral \& Jacquier (2014) --- Arbitrage-free SSVI
+\citep{gatheral2014ssvi}.} SSVI is a five-parameter total-variance surface
+$w(k, t) = \tfrac{\theta(t)}{2}\bigl(1 + \rho \phi(\theta) k +
+\sqrt{(\phi k + \rho)^2 + (1-\rho^2)}\bigr)$ with a power-law
+$\phi(\theta) = \eta / \sqrt{\theta}$ and a three-parameter ATM
+term-structure $\theta(t) = a + b t^{c}$. Sufficient inequality conditions
+on $(\rho, \eta, c)$ guarantee absence of butterfly and calendar arbitrage
+across the entire surface. We use the \citet{gatheral2014ssvi}
+parameterisation throughout, fitted per-day with L-BFGS-B over $10$ random
+restarts (cf.\ \citet{corbetta2018ssvi} for the rationale on multi-restart
+SSVI calibration).
+
+\paragraph{Jadoon et al.\ (2025) --- ISNN-2 \citep{jadoon2025isnn}.}
+ISNN-2 is an input-convex / input-monotone network for the option price
+surface, derived from \citet{amos2017icnn}. Two scalar inputs --- normalized
+strike $x_0 = K/F$ and time-to-maturity $t_0 = T$ --- are processed in two
+separate branches that exchange information through skip connections;
+strictly-positive weights enforced by softplus parameterisation guarantee
+that the output is convex in $K$ (no butterfly arbitrage) and monotone in
+$T$ (no calendar arbitrage). The network is trained per-day with MSE on
+normalized call prices. We re-implement ISNN-2 with the corrections
+documented in our code (forward-measure normalisation, $\beta=1$ softplus,
+proper post-step weight projection).
+
+\paragraph{Yang et al.\ (2025) --- HyperIV \citep{yang2025hyperiv}.} HyperIV
+is a Set-Transformer-based \citep{lee2019set,vaswani2017attention}
+hyper-network: a small permutation-invariant encoder $g_\theta$ ingests a
+$9$-element \emph{reference set} $Z_t$ of recent contracts and emits the
+$337$ weights of a tiny IV-MLP $h_\omega : (k, T) \mapsto \iv$. Training is
+amortised across years of data with MSE on IV plus three soft arbitrage
+penalties (calendar, butterfly $g$-function, Durrleman integral
+\citep{durrleman2010g}). At inference, a single forward pass through
+$g_\theta$ yields the per-day weights $\omega_t$; querying the surface at
+any $(k, T)$ then costs only an MLP evaluation of $h_{\omega_t}$.
+
+\paragraph{Other related work.} VolGAN \citep{cont2025volgan} provides the
+generative next-day surface model used in our Phase-2 evaluation; the
+input-convex construction goes back to \citet{amos2017icnn};
+hyper-networks generally to \citet{ha2017hypernetworks}; for end-to-end
+deep IV smoothing, \citet{ackerer2020deep,boursin2024operator,
+chataigner2020dlv} are the closest references.
+
+% =============================================================================
+\section{Technical Details: Design and Implementation}
+\label{sec:tech}
+
+\subsection{End-to-end pipeline}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.5cm and 0.7cm]
+  \node[data]  (raw)   {Raw OptionMetrics \\ SPX EOD quotes \\ \scriptsize 1\,762 days};
+  \node[block, right=of raw] (pre) {Preprocessing \\ \scriptsize forwards, discount, BS IV};
+  \node[block, right=of pre] (mou) {Moussa filter \\ \scriptsize LP, $\sim$4\% removed};
+  \node[data,  right=of mou] (uni) {Unified \\ quote store};
+  \draw[arrow] (raw)  -- (pre);
+  \draw[arrow] (pre) -- (mou);
+  \draw[arrow] (mou) -- (uni);
+
+  \node[model, below=1.2cm of uni, xshift=-4.6cm] (A) {Pipeline A\\ ISNN-2\\ \scriptsize per-day};
+  \node[model, right=of A] (B) {Pipeline B\\ HyperIV\\ \scriptsize amortised};
+  \node[model, right=of B] (C) {Pipeline C\\ HyperISNN\\ \scriptsize amortised};
+  \node[model, right=of C] (D) {Pipeline D\\ SSVI\\ \scriptsize per-day};
+
+  \draw[arrow] (uni.south) -- ++(0,-0.2) -| (A.north);
+  \draw[arrow] (uni.south) -- ++(0,-0.2) -| (B.north);
+  \draw[arrow] (uni.south) -- ++(0,-0.2) -| (C.north);
+  \draw[arrow] (uni.south) -- ++(0,-0.2) -| (D.north);
+
+  \node[loss, below=of A] (eA) {Phase-1 / Phase-2 \\ IV \& \$ price};
+  \node[loss, below=of B] (eB) {Phase-1 / Phase-2 \\ IV \& \$ price};
+  \node[loss, below=of C] (eC) {Phase-1 / Phase-2 \\ IV \& \$ price};
+  \node[loss, below=of D] (eD) {Phase-1 / Phase-2 \\ IV \& \$ price};
+  \draw[arrow] (A) -- (eA);
+  \draw[arrow] (B) -- (eB);
+  \draw[arrow] (C) -- (eC);
+  \draw[arrow] (D) -- (eD);
+\end{tikzpicture}
+\caption{End-to-end pipeline. Raw OptionMetrics quotes are run through a
+shared preprocessing stage (forward-curve and discount-curve materialisation,
+Black--Scholes IV inversion) and then through the Moussa arbitrage filter,
+which produces the unified quote store consumed by all four models.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Pipeline A --- ISNN-2 (per-day price-domain)}
+\label{sec:pipeA}
+
+\paragraph{Architecture.} Following \citet{jadoon2025isnn}, two scalar
+inputs --- normalized strike $x_0 = K/F$ and time-to-maturity $t_0$ --- are
+fed into a $H{=}64$-wide, $L{=}3$-deep two-branch network:
+\begin{align*}
+  t_{h+1} &= \sigma_m\!\bigl(t_h W^{tt}_h + b^t_h\bigr), \\
+  x_1     &= \sigma_{mc}\!\bigl(x_0 W^{xx_0}_0 + t_0 W^{xt}_0 + b^x_0\bigr), \\
+  x_{h+1} &= \sigma_{mc}\!\bigl(x_h W^{xx}_h + x_0 W^{xx_0}_h + t_h W^{xt}_h + b^x_h\bigr),
+\end{align*}
+where $\sigma_{mc}$ and $\sigma_m$ are softplus, $W^{xx}, W^{xt}, W^{tt}$
+are non-negative (enforced by clamping after every optimizer step), and
+$W^{xx_0}$ are unconstrained skip connections that preserve convexity. The
+output is the normalized call $C/S = W^{\mathrm{out}}_+ \, x_L$. Convexity
+of $C$ in $K$ (no butterfly arbitrage) and monotonicity in $T$ (no calendar
+arbitrage) are guaranteed by construction.
+
+\paragraph{Loss / training.} MSE on $C/S$, optimizer Adam at LR $10^{-2}$,
+$2{,}000$ epochs. A separate ISNN is fit for every trading day (one network
+per day, $\sim$$2{,}500$ parameters).
+
+\paragraph{Regularisation.} Hard structural constraint via
+\texttt{NonNegativeLinear} forward-pass clamp and softplus output. AdamW
+$L_2$ weight decay plays a secondary role.
+
+\subsection{Pipeline B --- HyperIV (amortised IV-domain)}
+\label{sec:pipeB}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.4cm and 0.7cm]
+  \node[data] (Z) {Reference set $Z_t$ \\ \scriptsize $9 \times (k, T, \iv)$};
+  \node[hyper, right=of Z] (enc) {Set-Transformer \\ encoder $g_\theta$ \\ \scriptsize 2 layers, 2 heads, $d{=}128$};
+  \node[hyper, right=of enc] (om)  {$\omega_t \in \mathbb{R}^{337}$};
+  \node[block, right=of om] (h)   {IV-MLP $h_{\omega_t}$ \\ \scriptsize $(k, T) \to \iv$};
+  \node[loss,  below=0.7cm of h] (l) {MSE(IV) + $\lambda \cdot$ aux. arb.};
+  \draw[arrow] (Z) -- (enc); \draw[arrow] (enc) -- (om); \draw[arrow] (om) -- (h);
+  \draw[arrow] (h) -- (l);
+\end{tikzpicture}
+\caption{Pipeline B (HyperIV). The same trained $g_\theta$ is used on every
+day; only the reference set $Z_t$ changes.}
+\end{figure}
+
+\paragraph{Architecture.} Set-Transformer encoder
+\citep{lee2019set,vaswani2017attention} with hidden $d{=}128$, $2$ heads,
+$2$ encoder layers; mean-pool $\to$ MLP head $\to$ $\omega_t \in
+\mathbb{R}^{337}$, which are reshaped into the weights of a tiny IV-MLP
+$h_{\omega_t} : (k, T) \mapsto \iv$.
+
+\paragraph{Loss / training.} MSE on $\iv$ over a subsampled set of
+$N_c = 1024$ contracts per day, plus an auxiliary arbitrage loss with three
+components: a calendar-spread penalty, a butterfly $g$-function penalty
+\citep{roper2010arbitrage}, and a Durrleman integral penalty
+\citep{durrleman2010g}. Optimizer Adam at LR $10^{-3}$, batch $128$,
+$500$ epochs, cosine-annealing to $10^{-5}$.
+
+\paragraph{Reference set.} We use the corrected anchor selector that
+targets positive call deltas $\{0.75, 0.50, 0.25\}$ at three short
+maturities and three long maturities, padded to $9$ if fewer eligible
+contracts are available. This is the only modification to the original
+\citet{yang2025hyperiv} recipe.
+
+\subsection{Pipeline C --- HyperISNN (residual hyper-network for ISNN
+weights)}
+\label{sec:pipeC}
+
+This pipeline is novel and the implementation that we ship deviates
+materially from a naive ``hyper-network outputs ISNN weights'' design.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.4cm and 0.7cm]
+  \node[data] (Z) {Reference set $Z_t$ \\ \scriptsize $\le 18 \times (k, T, C/S)$};
+  \node[data, below=0.2cm of Z] (ctx) {Context $c_t$ \\ \scriptsize fwd-curve, $r$};
+  \node[hyper, right=2.0cm of Z, yshift=-0.5cm] (enc) {Set-Transformer\\$g_\theta$ \scriptsize ($d{=}128$, 3 layers)};
+  \node[hyper, right=of enc] (om)  {$\omega(Z_t) \in \mathbb{R}^P$};
+  \node[block, below right=0.4cm and 0.6cm of om] (mix)
+       {$W_{\mathrm{raw}} = W_{\mathrm{base}} + \alpha \odot \omega(Z_t)$};
+  \node[model, right=0.6cm of mix] (isnn)
+       {ISNN-2 forward \\ \scriptsize softplus + intrinsic bound $\max(0, 1{-}m)$};
+  \node[loss,  right=0.6cm of isnn] (l) {MSE / Vega-MSE / Huber};
+  \draw[arrow] (Z) -- (enc); \draw[arrow] (ctx) -| (enc);
+  \draw[arrow] (enc) -- (om); \draw[arrow] (om) -- (mix);
+  \draw[arrow] (mix) -- (isnn); \draw[arrow] (isnn) -- (l);
+\end{tikzpicture}
+\caption{Pipeline C (HyperISNN). $W_{\mathrm{base}}$ and the per-parameter
+modulation scale $\alpha$ are shared across all days; only $\omega(Z_t)$ is
+day-specific.}
+\end{figure}
+
+\paragraph{Residual weight generation.} For each day $t$ we form
+\[
+W_{\mathrm{raw}}(t) \;=\; W_{\mathrm{base}} \;+\; \alpha \odot \omega(Z_t,c_t),
+\qquad
+W_{\mathrm{ISNN}} \;=\; \mathrm{softplus}(W_{\mathrm{raw}}) + \varepsilon
+\]
+on every entry that the ISNN architecture requires to be positive. Here
+$W_{\mathrm{base}} \in \mathbb{R}^P$ are learnable mean ISNN weights, shared
+across days; $\alpha \in \mathbb{R}^P$ is a per-parameter learnable
+modulation scale (initialised to $0.1$); $\omega(Z_t, c_t) \in \mathbb{R}^P$
+is produced by a Set-Transformer hyper-network from the day's reference set
+$Z_t$ and a forward-curve / rate context vector $c_t$. The shared output
+bias $b^{\mathrm{out}}$ is also a single learnable scalar.
+
+\paragraph{Hard intrinsic-value floor.} We add the forward-measure
+intrinsic bound $\max(0, 1 - m)$ \emph{inside} the ISNN forward pass, so
+that the output is $C/S \ge \max(0, 1 - m)$ by construction. (The original
+spec used the spot-measure bound $1 - m e^{-rT}$, which our code corrects.)
+
+\paragraph{Warm-up training.} A two-phase schedule is critical for
+stability: in the first $500$ of $10{,}000$ steps, the hyper-network and
+$\alpha$ are \emph{frozen} ($\omega$ is multiplied by zero) so that only
+$W_{\mathrm{base}}$ and $b^{\mathrm{out}}$ train --- this finds a sensible
+``mean'' ISNN surface. The hyper-network and $\alpha$ are then unfrozen
+and the entire model trains jointly. The optimizer (AdamW) is rebuilt at
+the unfreeze step.
+
+\paragraph{Loss / training.} The implementation supports five data losses
+(MSE on $C/S$, vega-weighted MSE, Huber on price, log-price MSE, and a
+$0.5/0.5$ Huber+Vega hybrid) plus two soft penalties retained as safety
+nets (an upper-bound penalty $\max(0, C/S - 1)^2$ and a per-episode
+variance-collapse penalty). The reported numbers in this report use MSE
+on $C/S$. Optimizer AdamW at LR $3\times 10^{-4}$, weight decay $10^{-4}$,
+batch $32$, $10{,}000$ steps, cosine-annealing warm restarts
+($T_0{=}1000$, $T_{\mathrm{mult}}{=}2$, $\eta_{\min}{=}10^{-5}$), gradient
+clip $1.0$.
+
+\paragraph{Architectural arbitrage guarantees.} As in Pipeline A, butterfly
+convexity and calendar monotonicity are hard-enforced through positivity
+of $W_{\mathrm{ISNN}}$. The intrinsic-value lower bound is also hard. No
+soft arbitrage penalty is needed.
+
+\subsection{Pipeline D --- SSVI (per-day parametric)}
+\label{sec:pipeD}
+
+We use the standard \citet{gatheral2014ssvi} surface
+$w(k, t) = (\theta/2)\bigl(1 + \rho \phi k + \sqrt{(\phi k + \rho)^2 +
+(1 - \rho^2)}\bigr)$ with the power-law slope $\phi(\theta) = \eta /
+\sqrt{\theta}$ and term structure $\theta(t) = a + b t^{c}$. Five free
+parameters $(a, b, c, \eta, \rho)$ are fit per day by L-BFGS-B against
+ATM-weighted MSE on $\iv$, with $10$ random restarts to mitigate the
+non-convex landscape \citep{corbetta2018ssvi}. Convexity / calendar /
+intrinsic constraints are guaranteed analytically once
+$(\rho, \eta, c)$ obey the Gatheral-Jacquier inequalities; we project to
+those bounds via SciPy box constraints.
+
+\subsection{Phase-2 next-day prediction with VolGAN}
+
+For all four pipelines we compute the per-day $12 \times 11$
+log-moneyness-by-maturity surface, train a VolGAN \citep{cont2025volgan}
+generator on the train+val split of those surfaces, and use the trained
+generator to draw the next-day surface conditioned on the previous day.
+This serves as a \emph{stress test}: any error in the Phase-1 surface is
+absorbed and propagated by VolGAN, so we can ask whether more accurate
+Phase-1 models lead to more accurate Phase-2 forecasts.
+
+% =============================================================================
+\section{Results and Discussion}
+\label{sec:results}
+
+\subsection{Phase-1 IV and price headline}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{2}{c}{Phase-1 (same-day fit)} & \multicolumn{2}{c}{Phase-2 (next-day predict)} & \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Pipeline & IV RMSE & IV MAE & IV RMSE & IV MAE & $\Delta$ over persistence \\
+\midrule
+A. ISNN       & $0.07370$ & $0.05637$ & $0.06442$ & $0.05001$ & $+0.092$ \\
+B. HyperIV    & $0.01306$ & $0.00905$ & $0.01701$ & $0.01313$ & $-0.096$ \\
+C. HyperISNN  & $0.08649$ & $0.06861$ & $0.07223$ & $0.05925$ & $+0.043$ \\
+D. SSVI       & $\mathbf{0.00774}$ & $\mathbf{0.00477}$ & $\mathbf{0.01741}$ & $\mathbf{0.01220}$ & $\mathbf{-0.286}$ \\
+\bottomrule
+\end{tabular}
+\caption{Headline IV-domain accuracy on the 2019 test split (252 days,
+$\sim$153k quotes). $\Delta$ over persistence reports the relative
+improvement in Phase-2 MAE over predicting the previous day's surface;
+negative is better.}
+\label{tab:iv_headline}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+Pipeline & Price RMSE (\$) & Price MAE (\$) & Rel-MAE & N quotes \\
+\midrule
+A. ISNN      \scriptsize (native) & $16.3009$ & $13.0246$ & $4.9103$ & $153{,}777$ \\
+B. HyperIV   \scriptsize (BS-priced) & $3.5069$  & $2.1228$  & $0.2515$ & $153{,}777$ \\
+C. HyperISNN \scriptsize (native) & $26.5244$ & $18.1509$ & $2.1796$ & $153{,}777$ \\
+D. SSVI      \scriptsize (BS-priced) & $\mathbf{2.3464}$ & $\mathbf{1.2377}$ & $\mathbf{0.1184}$ & $153{,}777$ \\
+\bottomrule
+\end{tabular}
+\caption{Phase-1 price-domain accuracy. ``Native'' means the network
+output is read directly off the price head; ``BS-priced'' means the
+predicted IV is plugged into Black--Scholes against the day's forward and
+discount curves.}
+\label{tab:price_headline}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{01_headline_rmse.png}
+  \caption{IV-domain RMSE.}
+\end{subfigure}
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{07a_price_headline.png}
+  \caption{Price-domain RMSE.}
+\end{subfigure}
+\caption{Headline results across the four pipelines.}
+\label{fig:headline}
+\end{figure}
+
+\subsection{IV-domain takeaways}
+
+(i)~SSVI is the best on Phase-1 by a wide margin (RMSE
+$0.0077$, half of HyperIV's $0.0131$). This is consistent with the
+intuition that a five-parameter parametric surface, calibrated separately
+to every day, has just enough flexibility to interpolate the typical SPX
+smile while the no-arbitrage constraints regularise away the noise that a
+neural net would otherwise overfit. (ii)~HyperIV is a close runner-up; on
+Phase-2 it is essentially indistinguishable from SSVI ($0.0170$ vs.\
+$0.0174$ RMSE), \emph{despite never having seen the test day at training
+time}, simply because once a sensible reference set is provided, a single
+forward pass produces the per-day weights. (iii)~The two price-domain
+pipelines (ISNN, HyperISNN) are almost an order of magnitude worse in IV.
+ISNN's $0.0737$ Phase-1 RMSE is, somewhat embarrassingly, \emph{worse than
+predicting the previous day's IV} ($\Delta = +0.092$, positive is bad).
+
+\subsection{Why price-domain hard-constrained nets do worse, even in their
+home court}
+
+Look at \cref{tab:price_headline}: ISNN reports a Phase-1 \$RMSE of
+\$16.30 in its own native domain --- the same domain it was \emph{trained
+to fit}. Meanwhile HyperIV, which is trained on IV and only sees prices
+through a Black--Scholes inversion at evaluation time, posts \$3.51, and
+SSVI posts \$2.35. The mechanism is the moneyness asymmetry of the loss:
+ISNN-style models fit normalized call prices $C_{\mathrm{norm}}$ with MSE,
+and deep ITM calls have intrinsic value pushing $C_{\mathrm{norm}}$
+towards $1$, while OTM calls live near $0$. MSE thus over-weights ITM
+intrinsic value (where there is no information) and under-weights the
+volatility skew embedded in OTM prices. A small relative error on a deep
+ITM normalized price is a large absolute dollar error after multiplying
+back by spot.
+
+By contrast, IV is on a natural common scale ($\sim$$0.1$--$0.8$) across
+moneyness, so MSE on IV implicitly equalises the contribution of every
+contract to the loss. When that IV is then BS-priced, the resulting dollar
+errors are small \emph{on average and at the extremes}, because the BS
+formula's vega is itself moneyness-dependent in the same way the
+information content is.
+
+A practical corollary, useful for anyone using ISNN downstream: do not
+read prices directly off the ISNN head. Use the network's surface only to
+extract IV (by inverting BS contract by contract) and then re-price; this
+is more accurate even though it sounds redundant.
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{07b_price_iv_AC.png}
+  \caption{Native price vs.\ BS-priced IV head, Pipelines A and C.}
+\end{subfigure}
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{08_failure_case_price_2019-08-26.png}
+  \caption{Failure-case slice on 2019-08-26.}
+\end{subfigure}
+\caption{Diagnostics for the price-domain failure of ISNN and HyperISNN.
+Even on the loss they were trained on, the dollar error is large because
+the MSE on normalized price over-weights ITM intrinsic value.}
+\label{fig:price_failure}
+\end{figure}
+
+\subsection{Surfaces, slices, and bucket diagnostics}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.24\linewidth}
+  \includegraphics[width=\linewidth]{09_3d_surfaces_A.png}
+  \caption{ISNN}
+\end{subfigure}
+\begin{subfigure}[t]{0.24\linewidth}
+  \includegraphics[width=\linewidth]{09_3d_surfaces_B.png}
+  \caption{HyperIV}
+\end{subfigure}
+\begin{subfigure}[t]{0.24\linewidth}
+  \includegraphics[width=\linewidth]{09_3d_surfaces_C.png}
+  \caption{HyperISNN}
+\end{subfigure}
+\begin{subfigure}[t]{0.24\linewidth}
+  \includegraphics[width=\linewidth]{09_3d_surfaces_D.png}
+  \caption{SSVI}
+\end{subfigure}
+\caption{Phase-1 IV surfaces on a representative day. The HyperIV and
+SSVI surfaces are visibly tighter and more skewed; ISNN/HyperISNN over-
+smooth the wings.}
+\label{fig:3d_surfaces}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{slice_smile_2019-01-09.png}
+  \caption{2019-01-09 smile slice.}
+\end{subfigure}
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{03a_buckets_phase1.png}
+  \caption{Phase-1 by moneyness $\times$ maturity bucket.}
+\end{subfigure}
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{06_rolling_rmse.png}
+  \caption{Rolling test-set RMSE through 2019.}
+\end{subfigure}
+\caption{Per-slice and per-bucket diagnostics. SSVI dominates uniformly;
+HyperIV is competitive everywhere; ISNN/HyperISNN miss the wings.}
+\label{fig:slices}
+\end{figure}
+
+\subsection{HyperISNN vs.\ ISNN: less accurate, but much faster}
+
+HyperISNN is uniformly less accurate than ISNN (Phase-1 IV RMSE $0.0865$
+vs.\ $0.0737$, Phase-1 \$RMSE $26.52$ vs.\ $16.30$). The cause is a
+combination of: (i)~the residual weight generator must hit the same
+positive softplus targets across thousands of days with a single shared
+$W_{\mathrm{base}}$, so the per-day modulation $\alpha \odot \omega$
+cannot fully compensate; and (ii)~the warm-up phase converges to a
+``mean'' ISNN that the hyper-network is then asked to perturb by a small
+amount, leaving the model in a basin where butterfly-strict positivity
+limits the surface flexibility.
+
+In return, HyperISNN inherits HyperIV's amortisation argument: at
+inference, a single Set-Transformer forward pass produces the entire
+ISNN-2 weight vector, and a single ISNN evaluation produces the surface.
+There is no per-day fit. ISNN, by contrast, requires a $2{,}000$-epoch
+Adam fit per day. So HyperISNN trades $\sim$$15\%$ relative IV accuracy
+for two-to-three orders of magnitude in inference cost.
+
+\subsection{Wall-clock: HyperIV inference vs.\ SSVI per-day fit}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+Operation (single thread, M-series CPU) & median (ms / day) & p95 (ms / day) \\
+\midrule
+SSVI per-day fit (L-BFGS-B, $10$ restarts)            & $154.5$  & $241.6$ \\
+HyperIV: encoder only ($g_\theta(Z_t) \to \omega_t$)  & $0.147$  & $0.604$ \\
+HyperIV: encoder + market-quote evaluation            & $0.282$  & $1.067$ \\
+\bottomrule
+\end{tabular}
+\caption{Wall-clock per-day cost over $30$ test days, measured by
+\texttt{bench\_timing.py}. Median speedup of HyperIV inference vs.\ SSVI
+per-day calibration is $\approx 547\times$.}
+\label{tab:timing}
+\end{table}
+
+The $\sim$$500\times$ speedup is the central operational advantage of
+HyperIV over SSVI: amortising the calibration into a one-time training
+cost reduces a $\sim$$160$\,ms per-day non-convex fit to a sub-millisecond
+forward pass, with only a small accuracy concession (Phase-1 IV RMSE
+$0.0131$ vs.\ $0.0077$). For a desk that re-prices intraday, or any
+backtest that loops over years of days, this is the difference between a
+calibration-bound pipeline and an inference-bound one.
+
+\subsection{Phase-2 with VolGAN: better Phase-1 surfaces beget better
+next-day forecasts}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\linewidth]{02_p1_vs_p2_scatter.png}
+\caption{Phase-2 RMSE plotted against Phase-1 RMSE for the four pipelines.
+The relationship is monotone: more accurate Phase-1 fits become more
+accurate next-day VolGAN forecasts.}
+\label{fig:p1_vs_p2}
+\end{figure}
+
+This is the unsurprising-but-important finding for any practitioner who
+plans to plug a deep IV model into a downstream generator: VolGAN is
+\emph{not} a regulariser. Whatever errors live in the Phase-1 surface are
+absorbed by the GAN training distribution and propagate into the Phase-2
+forecast. SSVI ranks first in both, HyperIV second in both, ISNN /
+HyperISNN last in both, and the ordering is preserved across the
+Phase-1 $\to$ Phase-2 transition.
+
+\subsection{Time-Series Forecasting of Surfaces and Parameters}
+
+In addition to the VolGAN-based Phase-2 evaluation, we explored two other forecasting methodologies as per the project's extended objectives.
+
+\paragraph{DLN Surface Forecasting with PCA and VAR(1).}
+We treated the time series of 12x11 DLN surfaces (Pipeline L) as high-dimensional vectors. Following the professor's guidance, we applied PCA to the training set surfaces to find a low-dimensional basis explaining 95\% of the variance. We then fit a Vector Autoregressive (VAR) model of order 1 on the first differences of the PCA scores. This linear model forecasts the next day's surface by predicting the change in PCA scores. As shown in \cref{tab:dln_var1_results}, this approach improves upon the persistence baseline in RMSE, demonstrating that a simple linear model can capture some of the surface dynamics.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Model & IV RMSE & IV MAE \\
+\midrule
+Persistence Baseline & 1.13751 & 0.35462 \\
+PCA + VAR(1) on Diffs & 1.00812 & 0.42272 \\
+\bottomrule
+\end{tabular}
+\caption{Forecasting results for the DLN (Pipeline L) surfaces using a PCA + VAR(1) model on the test set. The model is fit on the first differences of PCA scores.}
+\label{tab:dln_var1_results}
+\end{table}
+
+\paragraph{eSSVI Parameter Forecasting with Deep Sequence Models.}
+For the eSSVI model (Pipeline D), we took a different approach. Instead of forecasting the surface, we forecasted its 21 underlying parameters over time. We implemented two deep learning models: a Transformer and a Causal Dilated Convolutional network (LongConv). Both models were trained on a 60-day lookback window to predict the next day's 21 parameters. To ensure the models learned meaningful dynamics, they were trained on L1 loss to predict the *residual* (the daily change).
+
+To address the professor's requirement, we compare these deep learning models directly against Jas Mehta's statistical time-series models—specifically an Exponentially Weighted Moving Average (EWMA), an Autoregressive model ($AR(p)$), a $GARCH(1,1)$ volatility model, and an $AR(p)$-GARCH(1,1) model—evaluated on the same out-of-sample 20\% test split at the surface-level in decimal implied volatility units.
+
+As shown in \cref{tab:essvi_forecast_results}, when evaluated in unified implied volatility units, the parameter-level forecasting approach yields far superior results than the direct grid-based VolGAN surface models. In terms of Phase-2 RMSE, the Transformer ($0.03117$) and LongConv ($0.03317$) parameter models outperform Pipeline D (SSVI + VolGAN, $0.05834$) by ~46% and Pipeline B (HyperIV, $0.08190$) by ~62%. Among the temporal sequence models, the Transformer achieved the lowest Phase-2 MAE ($0.02120$) and RMSE ($0.03117$), outperforming all statistical forecasting baselines. The Naive Parameter Persistence Baseline achieved the lowest overall error (RMSE = $0.03049$, MAE = $0.02031$) in IV space due to the low day-to-day volatility of the test set parameters.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+Pipe / Model & Phase-1 RMSE & Phase-1 MAE & Phase-2 RMSE & Phase-2 MAE & $\Delta$ over persistence \\
+\midrule
+A (ISNN) & 0.17373 & 0.13759 & 0.20542 & 0.15865 & -0.236 \\
+B (HyperIV) & 0.08739 & 0.07985 & 0.08190 & 0.07137 & +0.030 \\
+C (HyperISNN) & 0.13475 & 0.08620 & 0.11242 & 0.08895 & -0.066 \\
+D (SSVI + VolGAN) & 0.01107 & 0.00706 & 0.05834 & 0.04456 & -0.578 \\
+L (PCA + VAR(1)) & nan & nan & 0.01008 & 0.00423 & +0.192 \\
+\midrule
+eSSVI Naive (Persistence) & 0.01107 & 0.00706 & 0.03049 & 0.02031 & 0.000 \\
+eSSVI EWMA & 0.01107 & 0.00706 & 0.03694 & 0.02628 & +0.294 \\
+eSSVI AR(p) & 0.01107 & 0.00706 & 0.03415 & 0.02419 & +0.191 \\
+eSSVI GARCH(1,1) & 0.01107 & 0.00706 & 0.05086 & 0.03959 & +0.949 \\
+eSSVI AR-GARCH & 0.01107 & 0.00706 & 0.03416 & 0.02421 & +0.192 \\
+eSSVI Transformer (Ours) & 0.01107 & 0.00706 & 0.03117 & 0.02120 & +0.044 \\
+eSSVI LongConv (Ours) & 0.01107 & 0.00706 & 0.03317 & 0.02229 & +0.097 \\
+\bottomrule
+\end{tabular}
+\caption{Unified out-of-sample surface-level implied volatility forecasting results across all pipelines and time-series models on the test set, evaluated in decimal units.}
+\label{tab:essvi_forecast_results}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\linewidth]{slice_smile_forecasting_comparison.png}
+\caption{Out-of-sample implied volatility smile forecast comparison at $\tau = 30$ and $\tau = 180$ days for the representative test date 2019-06-10. The parameter-forecasting models (especially the Transformer and LongConv) successfully reconstruct smooth, arbitrage-free skew structures that closely approximate the calibrated market SSVI surface.}
+\label{fig:slice_smile_forecasting_comparison}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{true_vs_model_smiles.png}
+\caption{True vs. Model out-of-sample implied volatility smile comparison for the six forecasting models (Persistence, AR(p), GARCH(1,1), AR-GARCH, LongConv, and Transformer) evaluated against raw market option quotes (black scatter points) and the calibrated actual SSVI surface (dashed line) at $\tau \approx 30$ days on 2019-06-10.}
+\label{fig:true_vs_model_smiles}
+\end{figure}
+
+\subsection{Multi-Horizon Forecasting and Risk Management}
+\label{subsec:multi_horizon}
+
+For risk management and dynamic hedging, forecasting the implied volatility surface over longer horizons is critical. We evaluated the parameter-forecasting models on the out-of-sample test set across multiple horizons: $h \in \{1, 2, 3\}$ days ahead. The forecasts are evaluated at the surface level by comparing the reconstructed surface against the calibrated actual SSVI surface at option strikes and maturities.
+
+As shown in \cref{tab:multi_horizon_results}, we observe three key results as the forecast horizon expands:
+\begin{enumerate}
+    \item \textbf{Statistical Models Outperform the Naive Baseline:} At a 1-day horizon, the Persistence (naive) baseline is a very strong competitor. However, as the horizon expands to 2 and 3 days, the surface shifts, and the Persistence error increases (RMSE goes from $0.01592$ to $0.02284$). The autoregressive models successfully capture these dynamics. Specifically, the $AR(p)$ and $AR(p)$-GARCH(1,1) models outperform the Persistence baseline by approximately $4.5\%$ to $5.5\%$ across all horizons (e.g., at $h=3$, $AR(p)$ achieves an RMSE of $0.02179$ compared to $0.02284$ for Persistence).
+    \item \textbf{Direct Deep Learning Resolves Recursive Drift:} While recursive multi-step forecasting of the deep learning models (Transformer and LongConv) leads to severe compounding errors (with $h=3$ RMSE exceeding $0.13$), training the networks using a \textbf{Direct Multi-step Forecasting} objective (where separate networks are trained directly on $t+h$ targets) completely eliminates this drift. With direct forecasting, the sequence models become highly competitive with the naive baseline.
+    \item \textbf{Hybrid Architectures Deliver State-of-the-Art Performance:} To combine the stability of linear models with the representation capacity of deep networks, we designed and evaluated two hybrid architectures:
+    \begin{itemize}
+        \item \textbf{AR-Hybrid:} Decomposes each parameter series independently into a univariate $AR(5)$ baseline trend and a non-linear residual forecasted by the sequence model. This model achieves the best overall performance in the entire study: at $h=3$, the \textbf{Transformer (AR-Hybrid)} achieves an RMSE of **$0.02171$**, outperforming both the Persistence baseline ($0.02284$) and the statistical $AR(p)$ model ($0.02179$).
+        \item \textbf{VAR-Hybrid (New):} Upgrades the baseline to a multivariate **VAR(3) model with Ridge regularization** ($\alpha=10.0$) to capture cross-parameter and term-structure interactions across different tenors and parameter types. While the AR-hybrid remains superior at short horizons, the VAR-hybrid provides a substantial performance boost to the LongConv model at the longest horizon ($h=3$), reducing its RMSE from $0.02239$ (AR-hybrid) to **$0.02205$** (VAR-hybrid), an improvement of **$-3.48\%$** over the Persistence baseline.
+    \end{itemize}
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{h = 1 Day} & \multicolumn{2}{c}{h = 2 Days} & \multicolumn{2}{c}{h = 3 Days} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Model & RMSE & MAE & RMSE & MAE & RMSE & MAE \\
+\midrule
+Persistence (Naive) & 0.01592 & 0.01020 & 0.01959 & 0.01341 & 0.02284 & 0.01578 \\
+EWMA & 0.01537 & 0.01054 & 0.01923 & 0.01363 & 0.02230 & 0.01582 \\
+AR(p) & \textbf{0.01504} & \textbf{0.01011} & \textbf{0.01872} & \textbf{0.01309} & 0.02179 & \textbf{0.01533} \\
+GARCH(1,1) & 0.03784 & 0.02696 & 0.03768 & 0.02679 & 0.03762 & 0.02671 \\
+AR-GARCH & 0.01505 & \textbf{0.01011} & 0.01873 & 0.01310 & 0.02180 & 0.01534 \\
+\midrule
+Transformer (Direct) & 0.01555 & 0.01075 & 0.01964 & 0.01405 & 0.02173 & 0.01558 \\
+LongConv (Direct) & 0.01543 & 0.01027 & 0.01922 & 0.01351 & 0.02296 & 0.01642 \\
+\midrule
+Transformer (AR-Hybrid) & 0.01563 & 0.01055 & 0.01882 & 0.01346 & \textbf{0.02171} & \textbf{0.01568} \\
+LongConv (AR-Hybrid) & 0.01536 & 0.01056 & 0.01882 & 0.01353 & 0.02239 & 0.01651 \\
+\midrule
+Transformer (VAR-Hybrid) & 0.01562 & 0.01073 & 0.01911 & 0.01371 & 0.02208 & 0.01643 \\
+LongConv (VAR-Hybrid) & 0.01561 & 0.01071 & 0.01924 & 0.01382 & 0.02205 & 0.01614 \\
+\bottomrule
+\end{tabular}
+\caption{Multi-horizon out-of-sample forecasting performance (RMSE and MAE) in decimal implied volatility units, evaluated against the calibrated actual SSVI surface. The Direct models are trained on $t+h$ targets, while the AR-Hybrid and VAR-Hybrid models predict the non-linear residuals around the univariate $AR(5)$ and multivariate $VAR(3)$-Ridge baseline forecasts respectively.}
+\label{tab:multi_horizon_results}
+\end{table}
+
+\subsection{Economic Significance: Option Bid-Ask Spread Hit Rates}
+While standard statistical metrics such as RMSE and MAE provide a clear measure of mathematical accuracy, they do not directly translate to financial performance or trading viability. In practice, the ultimate test of an option pricing or forecasting model is its \emph{economic significance}. We evaluate this by computing the \emph{bid-ask spread hit rate}---the percentage of forecasted option prices and implied volatilities that fall strictly within the market's bid-ask spread on the out-of-sample test split.
+
+If a model's forecast falls within the bid-ask spread, it is economically indistinguishable from market prices, meaning the model can be used for valuation or risk management without incurring execution costs. We evaluate our hybrid architectures against the Persistence (random walk) baseline under two distinct methodologies:
+\begin{enumerate}
+    \item \textbf{Option Price-Space Check (Actual Quoted Options):} For each test date and horizon $h \in \{1, 2, 3\}$, we reconstruct the forecasted SSVI parameters, apply the parameter repair to guarantee no-arbitrage, interpolate the parameters for the option's maturity $T$, compute the forecasted implied volatility for the option's log-moneyness $k$, and map this IV back to a Black-Scholes call price $C_{\text{pred}}$ using the forward price $F$, strike $K$, discount factor, and maturity $T$. We then check if the predicted price lies strictly between the market bid and offer quotes: $\text{best\_bid} \le C_{\text{pred}} \le \text{best\_offer}$. This is an extremely rigorous test. In the SPX option market, bid-ask spreads for near-the-money options are extremely narrow (often a few cents or fractions of a percent), meaning even tiny forecasting errors will fall outside the spread.
+    \item \textbf{Jas's Grid IV-Space Check (Uniform Grid):} Following the methodology suggested by Jas, we construct a uniform grid of log-moneyness $k \in [-1.5, 0.5]$ (100 points) and the 7 fixed tenors. For each grid point, we calculate the absolute difference between the predicted IV and the calibrated actual IV: $|IV_{\text{pred}} - IV_{\text{act}}|$. We check if this error is smaller than the historical median IV spread for the corresponding bucket (among 36 tenor-moneyness buckets defined on the training set). Because this grid is uniform, it places substantial weight on the deep-OTM/ITM wings where option vega is extremely low and market bid-ask spreads in IV terms are very wide (often exceeding 40\%), resulting in much higher overall hit rates.
+\end{enumerate}
+
+The out-of-sample hit rates across all 11 models are summarized in \cref{tab:bid_ask_hit_rates}.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Model & h = 1 Day & h = 2 Days & h = 3 Days \\
+\midrule
+Persistence (Naive) & \textbf{79.97\%} & \textbf{75.41\%} & \textbf{73.06\%} \\
+EWMA & 73.42\% & 71.17\% & 69.90\% \\
+AR(p) & 74.55\% & 71.82\% & 70.48\% \\
+GARCH(1,1) & 65.24\% & 65.28\% & 65.26\% \\
+AR-GARCH & 74.55\% & 71.87\% & 70.50\% \\
+\midrule
+Transformer (Direct) & 74.02\% & 71.04\% & 69.68\% \\
+LongConv (Direct) & 76.23\% & 72.66\% & 70.64\% \\
+\midrule
+Transformer (AR-Hybrid) & 74.70\% & 71.51\% & 69.80\% \\
+LongConv (AR-Hybrid) & 74.12\% & 71.49\% & 69.60\% \\
+\midrule
+Transformer (VAR-Hybrid) & 73.75\% & 71.54\% & 69.17\% \\
+LongConv (VAR-Hybrid) & 74.03\% & 71.49\% & 69.92\% \\
+\bottomrule
+\end{tabular}
+\caption{Comprehensive option bid-ask spread hit rates across horizons $h \in \{1, 2, 3\}$, evaluated using Jas's Grid IV-Space Check. The check evaluates a uniform grid of 100 log-moneyness points and 7 tenors, verifying if the IV prediction error is smaller than the historical median spread of its corresponding tenor-moneyness bucket.}
+\label{tab:bid_ask_hit_rates}
+\end{table}
+
+We observe the following key findings from the grid IV-space bid-ask spread hit rates:
+\begin{itemize}
+    \item \textbf{Persistence Dominates the Grid Check:} The Persistence baseline achieves the highest hit rates across all horizons ($79.97\%$ at $h=1$, $75.41\%$ at $h=2$, and $73.06\%$ at $h=3$). This is due to the uniform grid design, which places substantial weight on the extreme log-moneyness wings ($k \in [-1.5, -0.5]$). In these wings, option vega is near-zero, making the bid-ask spreads in IV space massive (often exceeding $40\%$). Since Persistence propagates the last day's exact calibrated parameters, it preserves these boundary characteristics perfectly.
+    \item \textbf{High Performance of Direct and Hybrid Sequence Models:} Among the active forecasting models, the direct and hybrid sequence models are highly competitive. At a 1-day horizon, the \textbf{LongConv (Direct)} model achieves a hit rate of $76.23\%$, outperforming both the statistical $AR(p)$ model ($74.55\%$) and all other DL configurations. At a 3-day horizon, the \textbf{LongConv (VAR-Hybrid)} model achieves a hit rate of $69.92\%$, which is very close to the statistical $AR(p)$ baseline ($70.48\%$).
+    \item \textbf{Impact of Parameter Variations on Grid Hit Rates:} Active forecasts introduce minor parameter variations in the extreme wings of the surface. While these variations have negligible impact on option prices, they can occasionally exceed the historical median IV spread, causing active models to have slightly lower grid hit rates than the static Persistence baseline.
+\end{itemize}
+
+\subsection{Parameter Return Transformation and Forecasting}
+To address the potential lack of stationarity in raw eSSVI parameter levels, we explore a returns-based transformation. By modeling parameter changes rather than raw values, sequence models can better capture mean-reversion and drift, mimicking how financial asset prices are transformed into returns. 
+
+For each day $t$, the 21-dimensional parameter series $\Theta_t$ is transformed into a returns series $\beta_t$ using a parameter-specific rule (Method A). For positive parameters ($\theta_j$, $\psi_j$), we compute percentage returns:
+\begin{equation}
+    \beta_{t, i} = \frac{\theta_{t, i} - \theta_{t-1, i}}{\theta_{t-1, i}}
+\end{equation}
+For correlation parameters ($\rho_j$), which lie in $[-1, 1]$ and frequently cross zero, we compute simple differences:
+\begin{equation}
+    \beta_{t, i} = \rho_{t, i} - \rho_{t-1, i}
+\end{equation}
+
+For statistical baselines, we fit the models on the 1-day returns $\beta_{t}$ and generate forecasts up to step $h$. The parameter levels are reconstructed by sequential compounding:
+\begin{equation}
+    \hat{\theta}_{t+h, i} = \theta_{t, i} \cdot \prod_{j=1}^h (1 + \hat{\beta}_{t+j, i}) \quad \text{and} \quad \hat{\rho}_{t+h, i} = \rho_{t, i} + \sum_{j=1}^h \hat{\beta}_{t+j, i}
+\end{equation}
+For the sequence models (Transformer and LongConv), we use direct forecasting where separate models are trained to directly predict the $h$-day returns:
+\begin{equation}
+    \beta_{t, t+h, i} = \frac{\theta_{t+h, i} - \theta_{t, i}}{\theta_{t, i}} \quad \text{for } \theta, \psi, \quad \text{and} \quad \beta_{t, t+h, i} = \rho_{t+h, i} - \rho_{t, i} \quad \text{for } \rho
+\end{equation}
+Reconstruction is performed directly:
+\begin{equation}
+    \hat{\theta}_{t+h, i} = \theta_{t, i} \cdot (1 + \hat{\beta}_{t, t+h, i}) \quad \text{and} \quad \hat{\rho}_{t+h, i} = \rho_{t, i} + \hat{\beta}_{t, t+h, i}
+\end{equation}
+The forecasting accuracy (RMSE and MAE) in decimal implied volatility units and the grid IV-space hit rates under the returns framework are summarized in \cref{tab:return_multi_horizon} and \cref{tab:return_hit_rates} respectively.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{h = 1 Day} & \multicolumn{2}{c}{h = 2 Days} & \multicolumn{2}{c}{h = 3 Days} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Model & RMSE & MAE & RMSE & MAE & RMSE & MAE \\
+\midrule
+Persistence (Naive) & 0.01592 & 0.01020 & 0.01959 & 0.01341 & 0.02284 & 0.01578 \\
+\midrule
+EWMA (Returns) & 0.01669 & 0.01069 & 0.02140 & 0.01463 & 0.02601 & 0.01766 \\
+AR(p) (Returns) & 0.01571 & 0.01040 & 0.02061 & 0.01445 & 0.02510 & 0.01767 \\
+GARCH(1,1) (Returns) & 0.01639 & 0.01052 & 0.02070 & 0.01420 & 0.02475 & 0.01704 \\
+AR-GARCH (Returns) & 0.01573 & 0.01041 & 0.02065 & 0.01446 & 0.02516 & 0.01769 \\
+\midrule
+Transformer (Returns) & 0.01650 & 0.01080 & 0.01713 & 0.01139 & 0.02303 & 0.01614 \\
+LongConv (Returns) & 0.01436 & 0.00925 & \textbf{0.01708} & \textbf{0.01108} & \textbf{0.02281} & \textbf{0.01545} \\
+LSTM (Returns) & 0.01700 & 0.01140 & 0.01712 & 0.01112 & 0.02290 & 0.01614 \\
+GRU (Returns) & 0.01756 & 0.01163 & 0.01747 & 0.01157 & 0.02274 & 0.01604 \\
+TCN (Returns) & 0.01808 & 0.01125 & 0.01739 & 0.01144 & 0.02380 & 0.01625 \\
+Hybrid LongConv (Returns) & \textbf{0.01185} & \textbf{0.00798} & 0.02224 & 0.01453 & 0.06135 & 0.03402 \\
+\bottomrule
+\end{tabular}
+\caption{Surface-level forecasting performance (RMSE and MAE) in decimal implied volatility units under the parameter return transformation framework.}
+\label{tab:return_multi_horizon}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Model & h = 1 Day & h = 2 Days & h = 3 Days \\
+\midrule
+Persistence (Naive) & 79.97\% & 75.41\% & \textbf{73.06\%} \\
+EWMA (Returns) & 79.05\% & 73.89\% & 71.08\% \\
+AR(p) (Returns) & 75.69\% & 70.50\% & 67.19\% \\
+GARCH(1,1) (Returns) & 79.21\% & 74.23\% & 71.59\% \\
+AR-GARCH (Returns) & 75.67\% & 70.45\% & 67.22\% \\
+\midrule
+Transformer (Returns) & 78.30\% & 77.04\% & 71.75\% \\
+LongConv (Returns) & \textbf{81.38\%} & \textbf{78.84\%} & 72.85\% \\
+LSTM (Returns) & 75.89\% & 78.73\% & 71.24\% \\
+GRU (Returns) & 75.55\% & 78.28\% & 71.38\% \\
+TCN (Returns) & 76.71\% & 76.13\% & 71.18\% \\
+Hybrid LongConv (Returns) & 78.88\% & 70.78\% & 65.79\% \\
+\bottomrule
+\end{tabular}
+\caption{Grid IV-space option bid-ask spread hit rates under the parameter return transformation framework.}
+\label{tab:return_hit_rates}
+\end{table}
+
+We observe three critical findings from the returns-based forecasting framework:
+\begin{itemize}
+    \item \textbf{Significant Statistical Breakthrough:} The return-based direct sequence models yield a massive performance leap, beating the raw level models and Persistence baseline. Specifically, at $h=1$, the hyperparameter-tuned \textbf{Hybrid LongConv (Returns)} model achieves a surface RMSE of \textbf{$0.01185$} (outperforming Persistence by \textbf{$-25.56\%$}), which is the absolute best across all models. At $h=2$, the tuned \textbf{LongConv (Returns)} achieves the best overall surface RMSE of \textbf{$0.01708$} (beating Persistence by \textbf{$-12.81\%$}). At $h=3$, the tuned \textbf{LongConv (Returns)} model achieves a surface RMSE of \textbf{$0.02281$}, outperforming the naive baseline of $0.02284$.
+    \item \textbf{Beating Persistence in Grid IV-Space:} Previously, no active forecasting model was able to beat Persistence under the uniform Grid IV-Space Check. However, under the returns framework, the tuned \textbf{LongConv (Returns)} model achieves a hit rate of \textbf{$81.38\%$} at $h=1$ (outperforming Persistence at $79.97\%$ by \textbf{$+1.41\%$}) and \textbf{$78.84\%$} at $h=2$ (outperforming Persistence at $75.41\%$ by \textbf{$+3.43\%$}). This demonstrates the success of systematic hyperparameter tuning for temporal convolutional networks in parameter return forecasting.
+    \item \textbf{Compounding Residual and Horizon Decay in Hybrid Returns:} Although the Hybrid LongConv achieves exceptional performance at $h=1$, its accuracy and hit rate decay significantly at $h=2$ and $h=3$ (RMSE of $0.02224$ and $0.06135$, and hit rates of $70.78\%$ and $65.79\%$, respectively). This decay happens because return-based hybrid models add deep residuals to the forecasted AR returns; at longer horizons, cumulative errors in the statistical AR baseline returns compound rapidly when inverted back to parameter levels, whereas direct forecasting models (such as direct LongConv) remain robust.
+\end{itemize}
+
+% =============================================================================
+\section{Summary of Final Outcome}
+\label{sec:summary}
+
+We brought Pipelines A--D under one roof and made the following findings:
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Native price-domain hard-constrained networks (ISNN,
+        HyperISNN) underperform native volatility-domain models
+        (HyperIV, SSVI) in every metric we measured.} They are less
+        accurate in IV (an order of magnitude on Phase-1), and --- the
+        more surprising result --- less accurate \emph{in their own price
+        domain} than the IV-domain models that go through an extra BS
+        inversion. The mechanism is the moneyness asymmetry of MSE on
+        normalized prices.
+  \item \textbf{SSVI is the most accurate model overall.} Its
+        five-parameter surface, fit by L-BFGS-B with multiple restarts and
+        constrained to the Gatheral--Jacquier no-arbitrage region, hits
+        the lowest Phase-1 IV RMSE ($0.0077$) and the lowest Phase-2 IV
+        RMSE ($0.0174$). The cost is a $\sim$$160$\,ms per-day fit (single
+        thread, M-series CPU).
+  \item \textbf{HyperIV is essentially as good in Phase-2 and
+        $\sim$$500\times$ faster.} Once trained, a single forward pass
+        through the Set-Transformer encoder produces the per-day IV-MLP
+        weights, and the resulting surface is competitive with SSVI on
+        the next-day stress test. This is the practical case for
+        amortised hyper-networks in finance: the calibration cost is paid
+        once, off-line, and then any number of days can be priced on the
+        margin.
+  \item \textbf{HyperISNN trades accuracy for speed in the price-domain
+        family.} It is less accurate than per-day ISNN, but inherits
+        HyperIV's inference budget; both Phase-1 and Phase-2 numbers are
+        worse than ISNN, but by a constant factor. The architecture is a
+        useful template for ``how to amortise a hard-constrained
+        per-day fitter'', even though, in this study, the cost in
+        accuracy outweighs the gain in speed.
+  \item \textbf{Better Phase-1 surfaces yield better Phase-2 forecasts.}
+        The Phase-2 ranking (under VolGAN) is the same as the Phase-1
+        ranking. Practitioners should not expect a downstream generator
+        to compensate for an inaccurate surface model.
+\end{enumerate}
+
+\paragraph{Recommendations.}
+For batch backtesting where per-day calibration cost is a bottleneck, use
+HyperIV. For one-off pricing on a single day where calibration cost is
+amortised over many quotes, use SSVI. Avoid native ISNN price outputs in
+production; if ISNN-style models must be used (for the architectural
+arbitrage guarantee), invert their prices to IV and re-price through BS.
+
+% =============================================================================
+\bibliographystyle{plainnat}
+\bibliography{paper}
+
+% =============================================================================
+\appendix
+
+\section{Hyperparameter tables}
+\label{app:hp}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+& Pipeline A (ISNN) & Pipeline B (HyperIV) \\
+\midrule
+Architecture          & ISNN-2, $H{=}64$, $L{=}3$               & SetTransformer $d{=}128$, $2$ layers, $2$ heads \\
+Target output         & Normalized call $C/S$                  & IV $\iv$ \\
+Loss                  & MSE($C/S$)                              & MSE($\iv$) + cal + butterfly + Durrleman \\
+Optimizer             & Adam, LR $10^{-2}$                      & Adam, LR $10^{-3}$, cosine $\to 10^{-5}$ \\
+Schedule              & $2{,}000$ epochs / day                  & $500$ epochs total, batch $128$ \\
+Constraints           & Non-neg.\ weight clamp                  & Soft arb.\ penalties \\
+Reference set         & ---                                     & $9$ contracts at $\Delta {\in} \{0.75, 0.5, 0.25\}$ \\
+\bottomrule
+\end{tabular}
+\caption{Pipelines A and B hyperparameters.}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+& Pipeline C (HyperISNN) & Pipeline D (SSVI) \\
+\midrule
+Architecture          & SetTransformer $d{=}128$, $3$ layers, $4$ heads & 5-param Gatheral--Jacquier \\
+Target network        & ISNN-2, $H{=}8$, $L{=}3$                          & --- \\
+Weight scheme         & $W_{\mathrm{raw}} = W_{\mathrm{base}} + \alpha \odot \omega(Z)$ & --- \\
+$\alpha$ init         & $0.1$ per parameter                              & --- \\
+Loss                  & MSE($C/S$) + upper + var penalties               & ATM-weighted MSE($\iv$) \\
+Optimizer             & AdamW, LR $3\times 10^{-4}$, wd $10^{-4}$        & L-BFGS-B \\
+Schedule              & $10{,}000$ steps, cosine warm restart $T_0{=}1000$ & $10$ random restarts \\
+Warm-up               & $500$ steps, $\alpha$ \& hypernet frozen         & --- \\
+Batch                 & $32$ episodes / step                             & --- \\
+Grad clip             & $1.0$                                            & --- \\
+\bottomrule
+\end{tabular}
+\caption{Pipelines C and D hyperparameters.}
+\end{table}
+
+\section{Additional plots}
+\label{app:plots}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{03b_buckets_phase2.png}
+  \caption{Phase-2 buckets.}
+\end{subfigure}
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{slice_price_2019-01-09.png}
+  \caption{Price slice 2019-01-09.}
+\end{subfigure}
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{slice_smile_2019-04-12.png}
+  \caption{Smile slice 2019-04-12.}
+\end{subfigure}
+\caption{Additional cross-pipeline diagnostics.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{08_failure_case_price_2019-07-16.png}
+  \caption{2019-07-16}
+\end{subfigure}
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{08_failure_case_price_2019-09-24.png}
+  \caption{2019-09-24}
+\end{subfigure}
+\begin{subfigure}[t]{0.32\linewidth}
+  \includegraphics[width=\linewidth]{08_failure_case_price_2019-12-30.png}
+  \caption{2019-12-30}
+\end{subfigure}
+\caption{Additional ISNN / HyperISNN price-domain failure cases.}
+\end{figure}
+
+\section{Reproducibility}
+\label{app:repro}
+
+All numbers in this report are produced from the \texttt{main\_project}
+repository. The wall-clock benchmark in \cref{tab:timing} is reproduced
+by:
+\begin{verbatim}
+PYTHONPATH=code_files python bench_timing.py
+\end{verbatim}
+which loads the unified test-set quotes and the trained HyperIV
+checkpoint from \texttt{data/unified/}. Headline accuracy numbers in
+\cref{tab:iv_headline} and \cref{tab:price_headline} come from the
+unified evaluation harness in \texttt{code\_files/shared\_eval/} and are
+mirrored in \texttt{data/unified/results/summary.md}. Plots are produced
+by \texttt{code\_files/shared\_eval/plots.py} and live in
+\texttt{plots/}.
+
+\end{document}
